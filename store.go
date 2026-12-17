@@ -107,6 +107,22 @@ func (s *Store) serveAPI(addr, token string) error {
 			return nil
 		}))
 	})
+	// POST /accounts {"api_token"}: the accounts a token can use, so account_id need not be typed.
+	mux.HandleFunc("POST /accounts", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			APIToken string `json:"api_token"` // used once, never saved
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.APIToken == "" {
+			reply(w, errors.New("api_token is required"))
+			return
+		}
+		list, err := listAccounts(in.APIToken)
+		if err != nil {
+			reply(w, err)
+			return
+		}
+		json.NewEncoder(w).Encode(list)
+	})
 	mux.HandleFunc("POST /deploy", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Profile   string `json:"profile"`
@@ -119,7 +135,7 @@ func (s *Store) serveAPI(addr, token string) error {
 			FB   string   `json:"fb"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Profile == "" {
-			reply(w, errors.New("profile, account_id and api_token are required"))
+			reply(w, errors.New("profile and api_token are required (and account_id when the token can use several accounts)"))
 			return
 		}
 		var oldUUID string

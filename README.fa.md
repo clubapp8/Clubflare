@@ -29,7 +29,7 @@ Worker را خودت در حساب رایگان Cloudflare می‌سازی؛ ه�
 
 ### الف) ساخت Worker (هر کاربر یک بار)
 1. در Cloudflare حساب رایگان بساز و یک بار بخش **Workers & Pages** را باز کن تا زیردامنه‌ی `workers.dev` ساخته شود. (اگر ساخته نشده باشد، دیپلوی خودش آن را ثبت می‌کند.)
-2. در **My Profile ← API Tokens** یک توکن بساز که فقط **Workers Scripts: Edit** را دارد. (قالب *Edit Cloudflare Workers* هم کار می‌کند ولی دسترسی بیشتری می‌دهد.) **Account ID** را هم از داشبورد بردار.
+2. در **My Profile ← API Tokens** یک توکن بساز که فقط **Workers Scripts: Edit** را دارد. (قالب *Edit Cloudflare Workers* هم کار می‌کند ولی دسترسی بیشتری می‌دهد.) **Account ID** را هم از داشبورد بردار؛ یا `account_id` را نگذار: اگر توکن دقیقاً یک حساب را ببیند (برای این کار به **Account Settings: Read** هم نیاز دارد)، هسته آن را با `GET /accounts` پیدا می‌کند.
 3. هسته را با API روشن اجرا کن (بخش ۲) و Worker را بساز:
 
 ```sh
@@ -112,6 +112,7 @@ curl --socks5-hostname 127.0.0.1:1819 https://example.com
 | `PUT /profiles/{name}` | افزودن یا جایگزینی کامل یک پروفایل |
 | `DELETE /profiles/{name}` | حذف پروفایل از هسته (Worker روی Cloudflare می‌ماند) |
 | `POST /active/{name}` | تغییر پروفایل فعال |
+| `POST /accounts` | بدنه‌ی `{"api_token"}`: حساب‌هایی که توکن می‌بیند (`[{"id","name"}]`) تا `account_id` را دستی ننویسی؛ توکن ذخیره نمی‌شود |
 | `POST /deploy` | ساخت یا به‌روزرسانی Worker (پایین) |
 
 بدنه‌ی `POST /deploy`:
@@ -119,7 +120,8 @@ curl --socks5-hostname 127.0.0.1:1819 https://example.com
 | فیلد | الزامی | معنی |
 | --- | --- | --- |
 | `profile` | بله | نام پروفایلی که ذخیره/به‌روزرسانی می‌شود |
-| `account_id`، `api_token` | بله | حساب Cloudflare؛ توکن ذخیره نمی‌شود |
+| `api_token` | بله | توکن API کلودفلر؛ ذخیره نمی‌شود |
+| `account_id` | نه | شناسه‌ی ۳۲ هگزی حساب. اگر نباشد، تنها حسابِ توکن استفاده می‌شود؛ اگر توکن چند حساب ببیند، خطا فهرست آنها را (نام و شناسه) می‌دهد و `account_id` لازم می‌شود. برای به‌روزرسانی/حذف هم همین‌طور |
 | `script_name` | خیر | `cf-xxxxxxxx`؛ اگر باشد **همان Worker** با همان UUID بازنویسی می‌شود (به‌روزرسانی)، وگرنه Worker جدید ساخته می‌شود |
 | `pips` | خیر | فهرست ProxyIP برای Worker (حداکثر ۱۶؛ فقط host یا IP بدون پورت) |
 | `fb` | خیر | آدرس سایت پوششی (فقط `http://` یا `https://`) |

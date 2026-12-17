@@ -14,7 +14,7 @@ You create the Worker yourself in a free Cloudflare account; there is no shared 
 
 ### a) Create the Worker (once per user)
 1. Sign up for a free Cloudflare account and open **Workers & Pages** once so the `workers.dev` subdomain exists. (If it does not, the deploy registers it.)
-2. Under **My Profile → API Tokens** create a token with only **Workers Scripts: Edit**. (The *Edit Cloudflare Workers* template also works but grants more.) Copy your **Account ID** from the dashboard.
+2. Under **My Profile → API Tokens** create a token with only **Workers Scripts: Edit**. (The *Edit Cloudflare Workers* template also works but grants more.) Copy your **Account ID** from the dashboard, or leave `account_id` out: if the token can use exactly one account (it needs **Account Settings: Read** for this), the core finds it with `GET /accounts`.
 3. Start the core with the API on and deploy:
 
 ```sh
@@ -97,6 +97,7 @@ Header required: `Authorization: Bearer <CLUBFLARE_API_TOKEN>`.
 | `PUT /profiles/{name}` | add or fully replace a profile |
 | `DELETE /profiles/{name}` | remove the profile from the core (the Worker stays on Cloudflare) |
 | `POST /active/{name}` | switch the active profile |
+| `POST /accounts` | body `{"api_token"}`: the accounts the token can use (`[{"id","name"}]`), so `account_id` need not be typed; the token is not saved |
 | `POST /deploy` | create or update the Worker (below) |
 
 `POST /deploy` body:
@@ -104,7 +105,8 @@ Header required: `Authorization: Bearer <CLUBFLARE_API_TOKEN>`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `profile` | yes | profile to save/update |
-| `account_id`, `api_token` | yes | Cloudflare account; the token is not saved |
+| `api_token` | yes | Cloudflare API token; not saved |
+| `account_id` | no | 32-hex Cloudflare Account ID. Left out, the token's only account is used; if the token can use several, the error lists them (name and ID) and `account_id` becomes required. Also applies to update/delete |
 | `script_name` | no | `cf-xxxxxxxx`; if given, **that Worker** is overwritten with the same UUID (update), otherwise a new Worker is created |
 | `pips` | no | ProxyIP list for the Worker (up to 16; host or IP without a port) |
 | `fb` | no | cover site URL (`http://` or `https://` only) |

@@ -293,3 +293,106 @@ func TestOptionsValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// accountsHandler answers GET /accounts with the given JSON result and counts how often it was asked.
+func accountsHandler(result string, asked *int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/accounts"):
+			*asked++
+			w.Write([]byte(`{"success":true,"result":` + result + `}`))
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/subdomain"):
+			w.Write([]byte(`{"success":true,"result":{"subdomain":"me"}}`))
+		default:
+			w.Write([]byte(`{"success":true,"result":{}}`))
+		}
+	}
+}
+
+func TestListAccountsKeepsOnlyValidIDs(t *testing.T) {
+	asked := 0
+	mock(t, accountsHandler(`[{"id":"`+acct+`","name":"Me"},{"id":"not-an-id","name":"Junk"}]`, &asked))
+	got, err := listAccounts(" " + tok + "\n")
+	want := []cfAccountInfo{{ID: acct, Name: "Me"}}
+	if err != nil || !reflect.DeepEqual(got, want) || asked != 1 {
+		t.Fatalf("%+v %v asked=%d", got, err, asked)
+	}
+}
+
+func TestListAccountsEmptyIsNotNil(t *testing.T) {
+	asked := 0
+	mock(t, accountsHandler(`[]`, &asked))
+	got, err := listAccounts(tok)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("%#v %v", got, err)
+	}
+}
+
+func TestListAccountsAuthHint(t *testing.T) {
+	mock(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		w.Write([]byte(`{"success":false,"errors":[{"code":9109,"message":"Unauthorized"}]}`))
+	})
+	_, err := listAccounts(tok)
+	if err == nil || !strings.Contains(err.Error(), "list accounts: Cloudflare 403") || !strings.Contains(err.Error(), "Account Settings") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestDeployFindsTheOnlyAccount(t *testing.T) {
+	asked := 0
+	var putPath string
+	h := accountsHandler(`[{"id":"`+acct+`","name":"Me"}]`, &asked)
+	mock(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/scripts/") {
+			putPath = r.URL.Path
+		}
+		h(w, r)
+	})
+	// Account ID left empty: the token's only account is used.
+	res, err := deployWorker("", tok, "", "")
+	if err != nil || asked != 1 || !strings.Contains(putPath, "/accounts/"+acct+"/workers/scripts/") || !strings.HasSuffix(res.Host, ".me.workers.dev") {
+		t.Fatalf("%+v %v asked=%d put=%q", res, err, asked, putPath)
+	}
+}
+
+func TestDeployWithAccountIDDoesNotListAccounts(t *testing.T) {
+	asked := 0
+	mock(t, accountsHandler(`[]`, &asked))
+	if _, err := deployWorker(acct, tok, "", ""); err != nil || asked != 0 {
+		t.Fatalf("%v asked=%d", err, asked)
+	}
+}
+
+func TestDeployAsksWhichAccount(t *testing.T) {
+	other := "fedcba9876543210fedcba9876543210"
+	asked, puts := 0, 0
+	h := accountsHandler(`[{"id":"`+acct+`","name":"Work"},{"id":"`+other+`","name":"Home"}]`, &asked)
+	mock(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			puts++
+		}
+		h(w, r)
+	})
+	_, err := deployWorker("", tok, "", "")
+	if err == nil || puts != 0 || !strings.Contains(err.Error(), "several accounts") ||
+		!strings.Contains(err.Error(), "Work ("+acct+")") || !strings.Contains(err.Error(), "Home ("+other+")") {
+		t.Fatalf("%v puts=%d", err, puts)
+	}
+}
+
+func TestDeployWithNoVisibleAccount(t *testing.T) {
+	asked := 0
+	mock(t, accountsHandler(`[]`, &asked))
+	if _, err := deployWorker("", tok, "", ""); err == nil || !strings.Contains(err.Error(), "no Cloudflare account") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestDeleteFindsTheAccount(t *testing.T) {
+	asked := 0
+	mock(t, accountsHandler(`[{"id":"`+acct+`","name":"Me"}]`, &asked))
+	if err := deleteWorker("", tok, "cf-0123abcd"); err != nil || asked != 1 {
+		t.Fatalf("delete: %v asked=%d", err, asked)
+	}
+}

@@ -159,17 +159,79 @@ func bundledWorkerVersion() int {
 	return n
 }
 
-// checkCreds validates the account ID and cleans the token.
+// checkCreds cleans the token and returns the account ID: the one given (checked), or, when it was
+// left empty, the token's only account (GET /accounts, see onlyAccount).
 func checkCreds(account, token string) (string, string, error) {
 	account = strings.TrimSpace(account)
-	if account == "" || token == "" {
-		return "", "", errors.New("account_id and api_token are required")
+	if strings.TrimSpace(token) == "" {
+		return "", "", errors.New("api_token is required")
+	}
+	token, err := normalizeToken(token)
+	if err != nil {
+		return "", "", err
+	}
+	if account == "" {
+		account, err = onlyAccount(token)
+		return account, token, err
 	}
 	if !accountIDRe.MatchString(account) {
 		return "", "", errors.New("the Account ID must be 32 hex characters (Cloudflare dashboard > Workers & Pages > right side, Account ID)")
 	}
+	return account, token, nil
+}
+
+// cfAccountInfo is one Cloudflare account a token can use.
+type cfAccountInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// listAccounts asks Cloudflare which accounts the token can use (GET /accounts), so the Account ID does not
+// have to be copied by hand. Entries without a valid 32-hex ID are dropped; the result is never nil.
+func listAccounts(token string) ([]cfAccountInfo, error) {
 	token, err := normalizeToken(token)
-	return account, token, err
+	if err != nil {
+		return nil, err
+	}
+	raw, e := cfCall("list accounts", token, "GET", "/accounts?per_page=50", "", nil)
+	if e != nil {
+		var ce *cfError
+		if errors.As(e, &ce) && ce.isAuth() {
+			return nil, fmt.Errorf("%w. This token may not be allowed to list accounts: add Account > Account Settings > Read to it, or paste the Account ID (Cloudflare dashboard > Workers & Pages > right side)", e)
+		}
+		return nil, e
+	}
+	var all []cfAccountInfo
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return nil, fmt.Errorf("list accounts: %w", err)
+	}
+	out := make([]cfAccountInfo, 0, len(all))
+	for _, a := range all {
+		if accountIDRe.MatchString(a.ID) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+// onlyAccount is the Account ID for a token given without one: its single account. No account, or several
+// (the error names them), means the caller has to provide the ID.
+func onlyAccount(token string) (string, error) {
+	list, err := listAccounts(token)
+	if err != nil {
+		return "", err
+	}
+	switch len(list) {
+	case 0:
+		return "", errors.New("this token can see no Cloudflare account: check its Account Resources, or paste the Account ID")
+	case 1:
+		return list[0].ID, nil
+	}
+	parts := make([]string, len(list))
+	for i, a := range list {
+		parts[i] = fmt.Sprintf("%s (%s)", a.Name, a.ID)
+	}
+	return "", fmt.Errorf("this token can use several accounts, so the Account ID is required: %s", strings.Join(parts, "; "))
 }
 
 // authHint adds the "what to do" explanation to a bare 401/403.
