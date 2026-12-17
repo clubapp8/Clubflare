@@ -1,84 +1,182 @@
 # Clubflare
 
-هسته‌ی بدون رابط گرافیکی: `برنامه ← SOCKS5 محلی ← Worker حساب خودت ← اینترنت`
+**English** · [فارسی](README.fa.md)
 
-## ۱. ساخت Worker (هر کاربر یک بار)
-1. حساب Cloudflare بساز و یک بار بخش Workers را باز کن تا زیردامنه‌ی `workers.dev` ساخته شود.
-2. از My Profile → API Tokens یک توکن بساز که فقط **Workers Scripts: Edit** را دارد (قالب *Edit Cloudflare Workers* هم کار می‌کند ولی دسترسی بیشتری می‌دهد).
-3. اجرا کن:
+A small headless core with no third-party dependencies (Go standard library only):
 
-سپس برنامه درخواست `POST /deploy` را می‌فرستد (پایین).
+```
+app → local SOCKS5 → WebSocket (VLESS) → a Worker in your own Cloudflare account → internet
+```
 
-## ۲. اجرا
+You create the Worker yourself in a free Cloudflare account; there is no shared server. The same core is the fifth core of the [8vpn](https://github.com/clubapp8) Android app.
+
+## 1. Quick start
+
+### a) Create the Worker (once per user)
+1. Sign up for a free Cloudflare account and open **Workers & Pages** once so the `workers.dev` subdomain exists. (If it does not, the deploy registers it.)
+2. Under **My Profile → API Tokens** create a token with only **Workers Scripts: Edit**. (The *Edit Cloudflare Workers* template also works but grants more.) Copy your **Account ID** from the dashboard.
+3. Start the core with the API on and deploy:
+
 ```sh
-CLUBFLARE_API_TOKEN=یک-رمز-تصادفی ./clubflare -config clubflare.json
-```
-SOCKS5 روی `127.0.0.1:1819` و API روی `127.0.0.1:1820` است.
+CLUBFLARE_API_TOKEN=some-random-secret ./clubflare -config clubflare.json &
 
-## API (هدر: `Authorization: Bearer <رمز>`)
-| درخواست | کار |
+curl -X POST http://127.0.0.1:1820/deploy \
+  -H "Authorization: Bearer some-random-secret" \
+  -d '{"profile":"home","account_id":"<ACCOUNT_ID>","api_token":"<CF_API_TOKEN>"}'
+```
+
+This creates a Worker named `cf-xxxxxxxx`, stores its address (`host`) and UUID in profile `home` and makes it active. The Cloudflare token is used for this request only and is never saved.
+
+### b) Connect
+After `READY socks5://127.0.0.1:1819` appears in the log, point any SOCKS5-capable app at it:
+
+```sh
+curl --socks5-hostname 127.0.0.1:1819 https://example.com
+```
+
+## 2. Running and flags
+
+```sh
+./clubflare -config clubflare.json -listen 127.0.0.1:1819 -api 127.0.0.1:1820
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-config` | `clubflare.json` | settings file (created if missing) |
+| `-listen` | `127.0.0.1:1819` | SOCKS5 address |
+| `-api` | `127.0.0.1:1820` | control API address |
+| `-ech-listen` | empty (off) | ECH gateway (section 7); loopback only |
+
+- The API starts only when the environment variable `CLUBFLARE_API_TOKEN` is set. It is separate from your Cloudflare token and only protects the local API.
+- Only the SOCKS5 `CONNECT` command (TCP) is supported.
+- Changes made through the API apply to **new** connections without a restart.
+
+## 3. Profile settings
+
+`clubflare.json` looks like `{"active":"home","profiles":{"home":{...}}}`. One profile:
+
+```json
+{
+  "host": "cf-1a2b3c4d.sub.workers.dev",
+  "uuid": "00000000-0000-0000-0000-000000000000",
+  "clean_ips": ["104.16.1.1", "[2606:4700::1]:443"],
+  "exits": {"de": "proxy.example.com"},
+  "exit": "de",
+  "fragment": true
+}
+```
+
+| Field | Meaning |
 | --- | --- |
-| `GET /config` | همه‌ی حساب‌ها و حساب فعال |
-| `POST /deploy` با `{"profile":"home","account_id":"..","api_token":".."}` | ساخت Worker و ذخیره‌ی حساب |
-| `POST /deploy` با فیلدهای اختیاری `script_name` (به‌روزرسانی همان Worker)، `pips` (لیست ProxyIP) و `fb` (سایت پوششی) | `pips`/`fb` در binding متنی `ENV` نوشته می‌شوند؛ هر بار به‌روزرسانی باید دوباره فرستاده شوند (آپلود همه‌ی bindingها را جایگزین می‌کند) |
-| `PUT /profiles/{name}` | افزودن یا جایگزینی کامل تنظیمات |
-| `POST /active/{name}` | تغییر حساب فعال |
-| `DELETE /profiles/{name}` | حذف حساب از برنامه (Worker روی Cloudflare می‌ماند) |
+| `host` | Worker address (`workers.dev` or your own domain). Also the `Host` header and the default SNI. |
+| `uuid` | VLESS id the Worker knows. |
+| `clean_ips` | Cloudflare entry IPs (IPv4, IPv6, `[IPv6]`, optional `:port`). Empty = DNS lookup of `host`. **Required on Android.** |
+| `exits` / `exit` | name → ProxyIP; `exit` picks one. Only changes the exit for sites behind Cloudflare. |
+| `fragment` | split the ClientHello to hide the SNI from simple DPI. |
+| `frag_len` | `[min,max]` bytes per piece (1..1000). Default 40. |
+| `frag_interval` | `[min,max]` ms between pieces (0..1000). Default 5. |
+| `frag_mode` | `first` (default) or `sni` (also cut inside the server name; falls back to `first` if no SNI is found). |
+| `sni` | SNI different from `host` (optional, host name only). |
+| `alpn` | ALPN list (at most 4; default only `http/1.1`). |
+| `keepalive` | seconds between pings on an idle tunnel (5..120; 0 = off). |
+| `warm` | number of ready connections kept (0..2; 0 = off). |
+| `plain` | no TLS; local testing only. |
 
-تنظیمات هر حساب:
-```json
-{"host":"name.sub.workers.dev","uuid":"...","clean_ips":["IP"],"exits":{"de":"PROXYIP"},"exit":"","fragment":true}
-```
-تنظیم اختیاری فرگمنت (فقط وقتی `fragment` روشن است؛ نبودنشان = رفتار قبلی: تکه‌های ۴۰ بایتی با فاصله‌ی ۵ms):
-```json
-{"frag_len":[10,40],"frag_interval":[2,8],"frag_mode":"sni"}
-```
-`frag_len` بازه‌ی طول هر تکه (بایت، ۱ تا ۱۰۰۰)، `frag_interval` بازه‌ی فاصله (میلی‌ثانیه، ۰ تا ۱۰۰۰) و `frag_mode`: `first` (پیش‌فرض) یا `sni` (علاوه بر تکه‌تکه‌کردن، وسط نام سرور هم بریده می‌شود؛ اگر SNI پیدا نشود مثل `first` رفتار می‌کند). مقدار بیرون از بازه به حد مجاز می‌رسد و بازه‌ی وارونه جابه‌جا می‌شود.
-SNI و ALPN جدا (اختیاری): `{"sni":"front.example.com","alpn":["http/1.1"]}`. بدون این فیلدها SNI همان `host` و ALPN فقط `http/1.1` است. هدر `Host` همیشه `host` می‌ماند و گواهی Worker همچنان با `host` راستی‌آزمایی می‌شود (نه با `sni`). **هشدار:** کلادفلر معمولاً اتصالی را که SNI و `Host` آن فرق دارد رد می‌کند یا به سایت دیگری می‌فرستد؛ فقط وقتی تنظیم کن که دلیل مشخص داری. اگر سرور `h2` را انتخاب کند اتصال رد می‌شود، چون ارتقای WebSocket روی HTTP/1.1 است.
-تغییرها برای اتصال‌های جدید بدون ری‌استارت اعمال می‌شوند.
-`exits` فقط خروجی سایت‌های پشت Cloudflare را عوض می‌کند.
-اگر `workers.dev` فیلتر بود، دامنه‌ی شخصی را در `host` بنویس.
+Notes:
+- Fragment fields only matter while `fragment` is on. Out-of-range values are clamped and reversed ranges are swapped. Absent fields = the old behavior (40-byte pieces, 5 ms apart, only the first write, the ClientHello).
+- `sni`/`alpn`: the `Host` header always stays `host`, and the Worker's certificate is still verified against `host` (not `sni`). **Warning:** Cloudflare usually rejects, or routes elsewhere, a connection whose SNI and `Host` differ; set it only when you know why. If the server picks `h2` the connection is refused, because the WebSocket upgrade needs HTTP/1.1.
+- If `workers.dev` is filtered where you are, put your own domain in `host`.
 
-## استفاده در برنامه
-باینری را اجرا کن، منتظر `READY` بمان و ترافیک TUN را به پورت SOCKS5 بده (همان کاری که با Aether می‌کنی).
-- برنامه‌ی خودت را از VPN مستثنا کن تا حلقه ایجاد نشود.
-- Android: باینری را به اسم `libclubflare.so` در `jniLibs` بگذار و `clean_ips` را حتماً پر کن (DNS داخلی Go روی اندروید کار نمی‌کند).
+## 4. Control API
 
-## DNS داخل تونل
-Worker نسخه‌ی ۳ به بعد، هر اتصال به **پورت ۵۳ (DNS روی TCP)** را به‌جای اتصال خام به resolver، به DoH (`security.cloudflare-dns.com`) تبدیل می‌کند. پس کافی است DNS را از راه SOCKS5 به `هر‌آی‌پی:53` با TCP بفرستی (مثلاً `1.1.1.1:53`)؛ مقصد واقعی مهم نیست و پاسخ از DoH می‌آید.
-همچنین `GET /<uuid>?dns=...` یا `POST /<uuid>` (با `application/dns-message`) یک اندپوینت DoH ساده است؛ مسیر دیگری همچنان ۴۰۴ می‌دهد. با متغیر اختیاری `DOH_URL` می‌شود resolver را عوض کرد.
-Workerهای قدیمی بدون تغییر کار می‌کنند؛ فقط برای داشتن این قابلیت «به‌روزرسانی Worker» بزن.
+Header required: `Authorization: Bearer <CLUBFLARE_API_TOKEN>`.
 
-## دروازه‌ی ECH برای API کلادفلر
-اگر `api.cloudflare.com` در شبکه‌ی تو با **نامش** (SNI) بسته است، هسته می‌تواند یک دروازه‌ی HTTP محلی بالا بیاورد که **فقط** به `https://api.cloudflare.com/client/v4/...` وصل می‌شود و نام را با ECH (Encrypted Client Hello) رمز می‌کند:
-```
-clubflare -ech-listen 127.0.0.1:1825
+| Request | Does |
+| --- | --- |
+| `GET /config` | all profiles and the active one |
+| `PUT /profiles/{name}` | add or fully replace a profile |
+| `DELETE /profiles/{name}` | remove the profile from the core (the Worker stays on Cloudflare) |
+| `POST /active/{name}` | switch the active profile |
+| `POST /deploy` | create or update the Worker (below) |
+
+`POST /deploy` body:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `profile` | yes | profile to save/update |
+| `account_id`, `api_token` | yes | Cloudflare account; the token is not saved |
+| `script_name` | no | `cf-xxxxxxxx`; if given, **that Worker** is overwritten with the same UUID (update), otherwise a new Worker is created |
+| `pips` | no | ProxyIP list for the Worker (up to 16; host or IP without a port) |
+| `fb` | no | cover site URL (`http://` or `https://` only) |
+
+`pips` and `fb` are written to a text binding named `ENV` and are **not** stored in the profile. An upload replaces all bindings, so **send them again on every update** or ENV is wiped (including anything you set by hand in the dashboard).
+
+## 5. The Worker
+
+`worker.js` (about 8 KB, with a `WORKER_VERSION` constant) handles WebSocket/VLESS only:
+
+- **Early data** in the `Sec-WebSocket-Protocol` header (saves a round trip).
+- **DNS:** a connection to **port 53 (DNS over TCP)** is turned into DoH (default `security.cloudflare-dns.com`, override with `DOH_URL`). Send DNS through SOCKS5 to `any-ip:53` over TCP. `GET /<uuid>?dns=...` and `POST /<uuid>` (`application/dns-message`) are a plain DoH endpoint. DNS over UDP is not supported.
+- **ProxyIP:** order: `?proxyip=` on the request (from the profile's `exit`) → random pick from `pips` → `PROXY_IP` variable. If the direct connection returns no bytes, it retries once through the ProxyIP.
+- **Cover site (`fb`):** non-WebSocket (and non-DoH) requests are proxied to that URL so the Worker looks like an ordinary site. The target is fixed by the Worker owner's ENV, so it is not an open proxy. Without `fb` the answer is 404.
+- **Compatibility:** old Workers that only have `env.UUID` keep working. Update the Worker (the same `POST /deploy` with `script_name`) to get new features.
+- Versions: 2 (stability, early data), 3 (DNS over DoH), 4 (ENV with `pips` and `fb`).
+
+> The copy of this Worker inside 8vpn (`clubflare-worker.js`) must always stay identical.
+
+## 6. Core features
+
+- **Smart IP choice:** the last good IP is tried first; failed IPs go to the back for 2 minutes (and are still tried if everything fails); up to 3 of the first IPs race in parallel, 300 ms apart, and the winner cancels the rest. TCP connect 4 s, TLS + upgrade 8 s.
+- **TLS:** standard Go `crypto/tls` (Go fingerprint), default ALPN `http/1.1`, default SNI `host`.
+- **Keepalive (optional):** while the tunnel is idle a WebSocket ping is sent every few seconds so NATs and middle boxes do not drop it. Pings are control frames and **do not count as Worker requests**.
+- **Warm connections (optional):** `warm` keeps ready connections (TCP + TLS + upgrade done) so the next SOCKS connection starts faster.
+  - **Cost:** each warm connection is one Worker request (free plan: 100,000 a day). The pool refills only for 2 minutes after the last real connection, then stays empty and costs nothing. A warm connection is closed after 45 seconds.
+  - A connection the server closed, or sent anything on, is not used; a fresh one is dialed instead.
+  - Changing the profile, exit, fragment or TLS settings empties the pool. The UUID is not part of the key.
+- In 8vpn (9.9+) `keepalive` and `warm` are in the Clubflare settings; `warm = 2` only by editing the JSON.
+
+## 7. ECH gateway for Cloudflare's API
+
+If `api.cloudflare.com` is blocked by **name** (SNI) where you are, the core can start a local HTTP gateway that connects **only** to `https://api.cloudflare.com/client/v4/...` and hides the name with ECH (Encrypted Client Hello):
+
+```sh
+./clubflare -ech-listen 127.0.0.1:1825
 curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:1825/client/v4/user/tokens/verify
 ```
-- پیش‌فرض خاموش است. آدرس باید loopback باشد (وگرنه شروع نمی‌شود).
-- پراکسی عمومی نیست: میزبان مقصد ثابت است، فقط مسیرهای `/client/v4/…` و متدهای GET/POST/PUT/PATCH/DELETE، سرآیند `Host` باید loopback باشد، بدنه حداکثر ۲MB.
-- تنظیم ECH و آدرس‌ها با DoH (`1.1.1.1`، `1.0.0.1`، `8.8.8.8`) گرفته و ۳۰ دقیقه کش می‌شود؛ اگر سرور ECH را رد کند و تنظیم تازه بدهد، یک بار با آن تکرار می‌شود. اگر همه‌ی این DoHها هم بسته باشند، دروازه کار نمی‌کند.
-- به Go ۱.۲۳ یا بالاتر نیاز دارد. تست‌های هندشیک واقعی ECH (روی سرور محلی) فقط با Go ۱.۲۴+ اجرا می‌شوند.
-- تنها روی SNI-blocking کمک می‌کند؛ اگر IPهای کلادفلر کلاً بسته باشند فایده‌ای ندارد.
 
-## Keepalive و اتصال گرم (اختیاری، پیش‌فرض خاموش)
-دو فیلد اختیاری در پروفایل (نبودنشان = دقیقاً رفتار قبلی):
-- `keepalive`: ثانیه (۵ تا ۱۲۰). وقتی تونل بیکار است، هسته هر چند ثانیه یک **ping** WebSocket می‌فرستد تا NAT و میانه‌راه‌ها اتصال را نبرند. ping فریم کنترلی است و **درخواست Worker حساب نمی‌شود**. ترافیک واقعی ping را عقب می‌اندازد (بیکاری حداقل نصف بازه).
-- `warm`: ۰ تا ۲. تعداد اتصال‌های آماده (TCP + TLS + ارتقای WebSocket انجام‌شده) که نگه داشته می‌شود تا اتصال SOCKS بعدی بدون این رفت‌وبرگشت‌ها شروع شود.
-  - **هزینه:** هر اتصال گرم یک درخواست Worker است (سقف رایگان ۱۰۰ هزار در روز). برای همین استخر فقط تا ۲ دقیقه بعد از آخرین اتصال واقعی دوباره پر می‌شود؛ بعد از آن خالی می‌ماند و چیزی مصرف نمی‌شود. اتصال گرم بعد از ۴۵ ثانیه بسته می‌شود.
-  - اتصالی که سرور بسته یا چیزی روی آن فرستاده باشد استفاده نمی‌شود؛ در این حالت مثل قبل اتصال تازه ساخته می‌شود.
-  - با عوض شدن پروفایل/خروجی/تنظیمات فرگمنت یا TLS، استخر خالی می‌شود. UUID جزو کلید نیست (هدر VLESS بعد از ارتقا فرستاده می‌شود).
-- در برنامه‌ی 8vpn (از ۹.۹) این دو در تنظیمات Clubflare هستند: کادر «پینگ» و سوئیچ «یک اتصال آماده نگه دار» (سوئیچ ۱ را می‌نویسد). مقدار ۲ فقط با ویرایش دستی `clubflare.json` ممکن است.
+- Off by default. The address must be loopback (otherwise it refuses to start).
+- Not a general proxy: fixed destination host, only `/client/v4/…` paths and GET/POST/PUT/PATCH/DELETE, the `Host` header must be loopback, body up to 2 MB.
+- The ECH config and addresses come from DoH (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`) and are cached for 30 minutes; if the server rejects ECH and sends a fresh config, it retries once with it. If all those DoH servers are blocked too, the gateway does not work.
+- Needs Go 1.23 or newer. The real ECH handshake tests run only on Go 1.24+.
+- Helps only against SNI blocking; useless if Cloudflare's IPs are blocked altogether.
 
-## محدودیت‌ها
-- فقط TCP (بدون UDP و QUIC)؛ DNS را از طریق TCP (پورت ۵۳، با Worker v3) یا DoH بفرست.
-- iOS هنوز پشتیبانی نمی‌شود.
-- استفاده از Worker به عنوان پروکسی ممکن است خلاف قوانین Cloudflare باشد و حساب مسدود شود.
+## 8. Using it in an app
 
-## ساخت
-`./build.sh` خروجی‌ها را در `dist/` می‌سازد.
+Run the binary, wait for the `READY` line and send TUN traffic to the SOCKS5 port.
+- Exclude your own app from the VPN to avoid a loop.
+- **Android:** ship the binary as `libclubflare.so` in `jniLibs` and always fill `clean_ips` (Go's built-in DNS does not work on Android).
+- 8vpn does all of this (deploy, update, delete, IP test and scan, usage, custom domain) with a graphical interface.
 
-## مجوز و منابع (Credits)
-Clubflare زیر **AGPL-3.0** منتشر می‌شود (فایل `LICENSE`، هم‌مجوز با 8vpn).
-ایده‌ی چند قابلیت (نسخه‌بندی Worker، DoH، روند دیپلوی، اسکنر IP و …) از پروژه‌ی [BPB-VPN](https://github.com/bia-pain-bache/BPB-VPN) (GPL-3.0) الهام گرفته شده، ولی کد آن کپی نشده و همه‌چیز از نو نوشته شده است. جزئیات در `NOTICE`.
-قاعده‌ی مشارکت: ایده بگیر، کد را کپی نکن؛ اگر کدی از پروژه‌ی دیگری لازم شد، مجوزش را بررسی و در `NOTICE` ثبت کن.
+## 9. Limits
+
+- TCP only (no UDP, no QUIC). Send DNS over TCP (port 53, Worker 3+) or DoH.
+- iOS is not supported.
+- The TLS fingerprint is Go's (uTLS is not added yet).
+- Using a Worker as a proxy may violate Cloudflare's terms and the account may be suspended; that is your responsibility.
+- Not tested against real Cloudflare or a real network during development; the automated tests use a fake Worker.
+
+## 10. Build and test
+
+```sh
+./build.sh          # outputs in dist/ (linux, windows, darwin, android/arm64)
+go vet ./...
+go test -race ./...
+```
+
+Go 1.23 or newer is required.
+
+## 11. License and credits
+
+Clubflare is released under **AGPL-3.0** (see `LICENSE`, same license as 8vpn).
+Several ideas (Worker versioning, DoH, the deploy flow, the IP scanner, …) were inspired by [BPB-VPN](https://github.com/bia-pain-bache/BPB-VPN) (GPL-3.0), but none of its code was copied; everything was written from scratch. See `NOTICE`.
+Contribution rule: take ideas, do not copy code; if code from another project is ever needed, check its license and record it in `NOTICE`.
