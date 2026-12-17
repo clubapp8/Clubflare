@@ -112,12 +112,23 @@ func (s *Store) serveAPI(addr, token string) error {
 			Profile   string `json:"profile"`
 			AccountID string `json:"account_id"`
 			APIToken  string `json:"api_token"` // used once, never saved
+			// ScriptName (cf-xxxxxxxx) = update that Worker in place, keeping the profile's UUID.
+			ScriptName string `json:"script_name"`
+			// Optional Worker settings (ENV binding). Not saved in the profile: send them again on every update.
+			PIPs []string `json:"pips"`
+			FB   string   `json:"fb"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Profile == "" {
 			reply(w, errors.New("profile, account_id and api_token are required"))
 			return
 		}
-		host, uuid, err := deploy(in.AccountID, in.APIToken)
+		var oldUUID string
+		if in.ScriptName != "" {
+			s.mu.RLock()
+			oldUUID = s.Profiles[in.Profile].UUID
+			s.mu.RUnlock()
+		}
+		res, err := deployWorkerWith(in.AccountID, in.APIToken, in.ScriptName, oldUUID, workerOptions{PIPs: in.PIPs, FB: in.FB})
 		if err != nil {
 			reply(w, err)
 			return
@@ -127,7 +138,7 @@ func (s *Store) serveAPI(addr, token string) error {
 			if !ok {
 				c.Fragment = true
 			}
-			c.Host, c.UUID = host, uuid
+			c.Host, c.UUID = res.Host, res.UUID
 			s.Profiles[in.Profile] = c
 			s.Active = in.Profile
 			return nil

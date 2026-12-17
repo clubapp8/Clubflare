@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -23,10 +25,14 @@ var workerJS []byte
 const cfAPI = "https://api.cloudflare.com/client/v4"
 
 var (
-	tokenChars   = regexp.MustCompile(`[^A-Za-z0-9_-]`)
-	globalKeyRe  = regexp.MustCompile(`^[0-9a-f]{37}$`)
-	accountIDRe  = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	cfHTTPClient = &http.Client{Timeout: 30 * time.Second}
+	tokenChars  = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+	globalKeyRe = regexp.MustCompile(`^[0-9a-f]{37}$`)
+	accountIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	// Only Workers this tool created (cf- + 8 hex) may be updated or deleted by name.
+	scriptNameRe    = regexp.MustCompile(`^cf-[0-9a-f]{8}$`)
+	uuidRe          = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	workerVersionRe = regexp.MustCompile(`WORKER_VERSION\s*=\s*(\d+)`)
+	cfHTTPClient    = &http.Client{Timeout: 30 * time.Second}
 )
 
 // normalizeToken cleans a pasted API token. Cloudflare only accepts [A-Za-z0-9_-] in a Bearer
@@ -46,7 +52,7 @@ func normalizeToken(in string) (string, error) {
 	case t == "":
 		return "", errors.New("the API token is empty")
 	case globalKeyRe.MatchString(t):
-		return "", errors.New("this looks like the Global API Key; create an API token instead (template: Edit Cloudflare Workers)")
+		return "", errors.New("this looks like the Global API Key; create an API token instead (permission: Workers Scripts: Edit)")
 	case len(t) < 30:
 		return "", errors.New("that does not look like a Cloudflare API token; copy the token itself")
 	}
@@ -139,8 +145,22 @@ func explainAuth(token, account string, e *cfError) error {
 	return fmt.Errorf("%w. %s", e, hint)
 }
 
-// deploy uploads the worker to the user's own account.
-func deploy(account, token string) (host, uuid string, err error) {
+// bundledWorkerVersion is the WORKER_VERSION constant inside the embedded worker.js (0 if absent).
+// The app stores it per account after a deploy and compares it later to offer an update.
+func bundledWorkerVersion() int {
+	m := workerVersionRe.FindSubmatch(workerJS)
+	if m == nil {
+		return 0
+	}
+	n := 0
+	for _, c := range m[1] {
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+// checkCreds validates the account ID and cleans the token.
+func checkCreds(account, token string) (string, string, error) {
 	account = strings.TrimSpace(account)
 	if account == "" || token == "" {
 		return "", "", errors.New("account_id and api_token are required")
@@ -148,55 +168,170 @@ func deploy(account, token string) (host, uuid string, err error) {
 	if !accountIDRe.MatchString(account) {
 		return "", "", errors.New("the Account ID must be 32 hex characters (Cloudflare dashboard > Workers & Pages > right side, Account ID)")
 	}
-	if token, err = normalizeToken(token); err != nil {
-		return "", "", err
+	token, err := normalizeToken(token)
+	return account, token, err
+}
+
+// authHint adds the "what to do" explanation to a bare 401/403.
+func authHint(token, account string, e error) error {
+	var ce *cfError
+	if errors.As(e, &ce) && ce.isAuth() {
+		return explainAuth(token, account, ce)
 	}
+	return e
+}
 
-	u := make([]byte, 20)
-	rand.Read(u)
-	name := fmt.Sprintf("cf-%x", u[16:])
-	u[6], u[8] = u[6]&0x0f|0x40, u[8]&0x3f|0x80
-	uuid = fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+// workerOptions are the optional settings written to the Worker's ENV text binding
+// (read by settings() in worker.js, WORKER_VERSION >= 4). Both fields empty = no ENV binding at all,
+// exactly like Workers deployed before ENV existed (they only have the UUID secret).
+type workerOptions struct {
+	PIPs []string `json:"pips"` // fallback exits (host or IP, no port); one is chosen at random per connection
+	FB   string   `json:"fb"`   // cover site: non-WebSocket requests are proxied to this http(s) URL
+}
 
-	base := "/accounts/" + url.PathEscape(account) + "/workers"
-	fail := func(e error) (string, string, error) {
-		var ce *cfError
-		if errors.As(e, &ce) && ce.isAuth() {
-			e = explainAuth(token, account, ce)
+const (
+	maxPIPs = 16
+	maxFB   = 512
+)
+
+var hostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
+// clean validates and normalizes options (trims, drops blanks and duplicates). It rejects anything the
+// Worker would silently ignore, so a typo is reported instead of leaving a half-working Worker.
+func (o workerOptions) clean() (workerOptions, error) {
+	out := workerOptions{PIPs: []string{}}
+	seen := map[string]bool{}
+	for _, p := range o.PIPs {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[strings.ToLower(p)] {
+			continue
 		}
-		return "", "", e
+		if len(p) > 253 || (net.ParseIP(p) == nil && !hostRe.MatchString(p)) {
+			return out, fmt.Errorf("invalid ProxyIP %q: use a host name or an IP address without port or scheme", p)
+		}
+		seen[strings.ToLower(p)] = true
+		out.PIPs = append(out.PIPs, p)
 	}
+	if len(out.PIPs) > maxPIPs {
+		return out, fmt.Errorf("at most %d ProxyIPs are allowed", maxPIPs)
+	}
+	if fb := strings.TrimSpace(o.FB); fb != "" {
+		u, err := url.Parse(fb)
+		switch {
+		case len(fb) > maxFB:
+			return out, errors.New("the cover site URL is too long")
+		case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "":
+			return out, errors.New("the cover site must be a full http:// or https:// URL")
+		case u.User != nil:
+			return out, errors.New("the cover site URL must not contain a user name or password")
+		}
+		out.FB = fb
+	}
+	return out, nil
+}
+
+// envJSON is the value of the ENV binding, or "" when there is nothing to set. The UUID is not
+// repeated here: it stays in its own secret binding, so ENV holds no secret and can be plain text.
+func (o workerOptions) envJSON() string {
+	if len(o.PIPs) == 0 && o.FB == "" {
+		return ""
+	}
+	pips := o.PIPs
+	if pips == nil {
+		pips = []string{}
+	}
+	b, _ := json.Marshal(struct {
+		V    int      `json:"v"`
+		PIPs []string `json:"pips"`
+		FB   string   `json:"fb,omitempty"`
+	}{1, pips, o.FB})
+	return string(b)
+}
+
+// deployResult describes one deployed Worker.
+type deployResult struct {
+	Host    string `json:"host"`
+	UUID    string `json:"uuid"`
+	Script  string `json:"script_name"`
+	Version int    `json:"worker_version"`
+	Updated bool   `json:"updated"` // true when an existing script was overwritten
+}
+
+// deploy creates a brand-new Worker. Kept for callers that only need host and uuid.
+func deploy(account, token string) (host, uuid string, err error) {
+	r, err := deployWorker(account, token, "", "")
+	return r.Host, r.UUID, err
+}
+
+// deployWorker uploads worker.js. With name == "" it creates a new Worker with a fresh UUID.
+// With a name (a cf-xxxxxxxx script made by this tool) it overwrites that same script and keeps
+// the given UUID, so the saved host and UUID on the client stay valid and no orphan is left.
+func deployWorker(account, token, name, uuid string) (deployResult, error) {
+	return deployWorkerWith(account, token, name, uuid, workerOptions{})
+}
+
+// deployWorkerWith is deployWorker plus optional ENV settings. Uploading replaces ALL bindings of the
+// script, so an update must pass the options again; with empty options the ENV binding is removed
+// and the Worker behaves like one deployed before ENV existed.
+func deployWorkerWith(account, token, name, uuid string, opts workerOptions) (res deployResult, err error) {
+	if account, token, err = checkCreds(account, token); err != nil {
+		return res, err
+	}
+	if opts, err = opts.clean(); err != nil {
+		return res, err
+	}
+	res.Updated = name != ""
+	if res.Updated {
+		if !scriptNameRe.MatchString(name) {
+			return res, errors.New("script name must look like cf-xxxxxxxx (a Worker made by this app)")
+		}
+		if !uuidRe.MatchString(uuid) {
+			return res, errors.New("updating a Worker needs its existing UUID")
+		}
+	} else {
+		u := make([]byte, 20)
+		rand.Read(u)
+		name = fmt.Sprintf("cf-%x", u[16:])
+		u[6], u[8] = u[6]&0x0f|0x40, u[8]&0x3f|0x80
+		uuid = fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+	}
+	fail := func(e error) (deployResult, error) { return res, authHint(token, account, e) }
+	base := "/accounts/" + url.PathEscape(account) + "/workers"
 
 	// 1. The workers.dev subdomain. A new account has none (code 10007): register one like the dashboard does.
 	var sub struct{ Subdomain string }
-	res, e := cfCall("workers.dev subdomain", token, "GET", base+"/subdomain", "", nil)
+	raw, e := cfCall("workers.dev subdomain", token, "GET", base+"/subdomain", "", nil)
 	if e != nil {
 		var ce *cfError
 		if !errors.As(e, &ce) || ce.Code != 10007 {
 			return fail(e)
 		}
 	} else {
-		json.Unmarshal(res, &sub)
+		json.Unmarshal(raw, &sub)
 	}
 	if sub.Subdomain == "" {
 		b := make([]byte, 5)
 		rand.Read(b)
 		body, _ := json.Marshal(map[string]string{"subdomain": fmt.Sprintf("cf%x", b)})
-		if res, e = cfCall("register workers.dev subdomain", token, "PUT", base+"/subdomain", "application/json", body); e != nil {
+		if raw, e = cfCall("register workers.dev subdomain", token, "PUT", base+"/subdomain", "application/json", body); e != nil {
 			return fail(e)
 		}
-		json.Unmarshal(res, &sub)
+		json.Unmarshal(raw, &sub)
 		if sub.Subdomain == "" {
-			return "", "", errors.New("this account has no workers.dev subdomain yet; open Workers once in the Cloudflare dashboard")
+			return res, errors.New("this account has no workers.dev subdomain yet; open Workers once in the Cloudflare dashboard")
 		}
 	}
 
-	// 2. Upload the script. The metadata part is JSON, with its own content type.
+	// 2. Upload the script (PUT is an upsert, so the same call updates). The metadata part is JSON.
 	var b bytes.Buffer
 	m := multipart.NewWriter(&b)
+	bindings := []map[string]string{{"type": "secret_text", "name": "UUID", "text": uuid}}
+	if env := opts.envJSON(); env != "" {
+		bindings = append(bindings, map[string]string{"type": "plain_text", "name": "ENV", "text": env})
+	}
 	meta, _ := json.Marshal(map[string]any{
 		"main_module": "worker.js", "compatibility_date": time.Now().UTC().Format("2006-01-02"),
-		"bindings": []map[string]string{{"type": "secret_text", "name": "UUID", "text": uuid}},
+		"bindings": bindings,
 	})
 	mp, _ := m.CreatePart(textproto.MIMEHeader{
 		"Content-Disposition": {`form-data; name="metadata"`},
@@ -213,9 +348,54 @@ func deploy(account, token string) (host, uuid string, err error) {
 		return fail(e)
 	}
 
-	// 3. Turn on the workers.dev address.
+	// 3. Turn on the workers.dev address (idempotent).
 	if _, e = cfCall("enable workers.dev", token, "POST", base+"/scripts/"+name+"/subdomain", "application/json", []byte(`{"enabled":true}`)); e != nil {
 		return fail(e)
 	}
-	return name + "." + sub.Subdomain + ".workers.dev", uuid, nil
+	res.Host, res.UUID, res.Script, res.Version = name+"."+sub.Subdomain+".workers.dev", uuid, name, bundledWorkerVersion()
+	return res, nil
+}
+
+// deleteWorker removes one Worker made by this tool. A script that is already gone counts as success.
+func deleteWorker(account, token, name string) error {
+	account, token, err := checkCreds(account, token)
+	if err != nil {
+		return err
+	}
+	if !scriptNameRe.MatchString(name) {
+		return errors.New("only Workers named cf-xxxxxxxx (made by this app) can be deleted")
+	}
+	_, e := cfCall("delete Worker", token, "DELETE", "/accounts/"+url.PathEscape(account)+"/workers/scripts/"+name, "", nil)
+	var ce *cfError
+	if errors.As(e, &ce) && ce.Status == 404 {
+		return nil
+	}
+	return authHint(token, account, e)
+}
+
+// listOrphans returns this tool's Workers (cf-xxxxxxxx) on the account, except the ones in keep.
+// Nothing is deleted here; the app shows the list and deletes only what the person confirms.
+func listOrphans(account, token string, keep []string) ([]string, error) {
+	account, token, err := checkCreds(account, token)
+	if err != nil {
+		return nil, err
+	}
+	raw, e := cfCall("list Workers", token, "GET", "/accounts/"+url.PathEscape(account)+"/workers/scripts", "", nil)
+	if e != nil {
+		return nil, authHint(token, account, e)
+	}
+	var all []struct{ ID string }
+	json.Unmarshal(raw, &all)
+	skip := map[string]bool{}
+	for _, k := range keep {
+		skip[k] = true
+	}
+	out := []string{}
+	for _, s := range all {
+		if scriptNameRe.MatchString(s.ID) && !skip[s.ID] {
+			out = append(out, s.ID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }

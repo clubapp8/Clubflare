@@ -1,0 +1,15 @@
+Clubflare
+Licensed under the GNU Affero General Public License v3.0 (see LICENSE).
+
+Inspiration
+-----------
+Several features planned for Clubflare (Worker versioning and settings, DNS-over-HTTPS
+relay, Cloudflare API deployment flow, IP scanner, fragment options, ECH gateway) are
+inspired by the ideas in BPB-VPN (https://github.com/bia-pain-bache/BPB-VPN, GPL-3.0).
+
+No BPB-VPN source code is copied into this repository. The ideas are re-implemented
+from scratch. Any future change that does reuse BPB-VPN code must keep its GPL-3.0
+notice and be recorded here.
+
+The VLESS protocol and the Cloudflare Workers `connect()` socket API are public
+specifications/APIs and are used as documented.
