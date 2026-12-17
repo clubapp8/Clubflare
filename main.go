@@ -2,14 +2,12 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"log"
 	"os"
 )
 
 type Config struct {
-	Listen   string            `json:"listen"`
 	Host     string            `json:"host"` // worker domain
 	UUID     string            `json:"uuid"`
 	CleanIPs []string          `json:"clean_ips"` // entry IPs; empty = DNS
@@ -20,26 +18,18 @@ type Config struct {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "deploy" {
-		deploy(os.Args[2:])
-		return
-	}
-	path := flag.String("config", "clubflare.json", "config file")
-	exit := flag.String("exit", "", "exit name from config")
+	path := flag.String("config", "clubflare.json", "settings file (created if missing)")
+	listen := flag.String("listen", "127.0.0.1:1819", "SOCKS5 address")
+	api := flag.String("api", "127.0.0.1:1820", "control API address")
 	flag.Parse()
-	raw, err := os.ReadFile(*path)
+	s, err := load(*path)
 	if err != nil {
 		log.Fatal(err)
 	}
-	c := Config{Listen: "127.0.0.1:1819", Fragment: true}
-	if err := json.Unmarshal(raw, &c); err != nil {
-		log.Fatal(err)
+	if token := os.Getenv("CLUBFLARE_API_TOKEN"); token != "" {
+		go func() { log.Fatal(s.serveAPI(*api, token)) }()
+	} else {
+		log.Print("control API off: CLUBFLARE_API_TOKEN is not set")
 	}
-	if *exit != "" {
-		c.Exit = *exit
-	}
-	if _, ok := c.Exits[c.Exit]; c.Exit != "" && !ok {
-		log.Fatalf("unknown exit %q", c.Exit)
-	}
-	log.Fatal(serve(c))
+	log.Fatal(serve(*listen, s))
 }

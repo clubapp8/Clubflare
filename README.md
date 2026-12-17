@@ -7,31 +7,30 @@
 2. از My Profile → API Tokens با قالب **Edit Cloudflare Workers** یک توکن بساز.
 3. اجرا کن:
 
-```sh
-CF_API_TOKEN=... CF_ACCOUNT_ID=... ./clubflare deploy
-```
+سپس برنامه درخواست `POST /deploy` را می‌فرستد (پایین).
 
-## ۲. اتصال
+## ۲. اجرا
 ```sh
-./clubflare -config clubflare.json      # خط READY یعنی پورت محلی آماده است
-./clubflare -config clubflare.json -exit de
+CLUBFLARE_API_TOKEN=یک-رمز-تصادفی ./clubflare -config clubflare.json
 ```
+SOCKS5 روی `127.0.0.1:1819` و API روی `127.0.0.1:1820` است.
 
-## تنظیمات
+## API (هدر: `Authorization: Bearer <رمز>`)
+| درخواست | کار |
+| --- | --- |
+| `GET /config` | همه‌ی حساب‌ها و حساب فعال |
+| `POST /deploy` با `{"profile":"home","account_id":"..","api_token":".."}` | ساخت Worker و ذخیره‌ی حساب |
+| `PUT /profiles/{name}` | افزودن یا جایگزینی کامل تنظیمات |
+| `POST /active/{name}` | تغییر حساب فعال |
+| `DELETE /profiles/{name}` | حذف حساب از برنامه (Worker روی Cloudflare می‌ماند) |
+
+تنظیمات هر حساب:
 ```json
-{
-  "listen": "127.0.0.1:1819",
-  "host": "name.sub.workers.dev",
-  "uuid": "...",
-  "clean_ips": ["IP تمیز اول", "IP تمیز دوم"],
-  "exits": { "de": "PROXYIP آلمان", "nl": "PROXYIP هلند" },
-  "exit": "",
-  "fragment": true
-}
+{"host":"name.sub.workers.dev","uuid":"...","clean_ips":["IP"],"exits":{"de":"PROXYIP"},"exit":"","fragment":true}
 ```
-- `clean_ips`: نقطه‌ی ورود به Cloudflare. به ترتیب امتحان می‌شوند؛ روی اینترنت خودت تست کن.
-- `exits`: فقط خروجی سایت‌هایی را عوض می‌کند که پشت Cloudflare هستند. خروجی بقیه‌ی سایت‌ها را Cloudflare تعیین می‌کند.
-- `host`: اگر `workers.dev` فیلتر بود، دامنه‌ی شخصی را به Worker وصل کن و اینجا بنویس.
+تغییرها برای اتصال‌های جدید بدون ری‌استارت اعمال می‌شوند.
+`exits` فقط خروجی سایت‌های پشت Cloudflare را عوض می‌کند.
+اگر `workers.dev` فیلتر بود، دامنه‌ی شخصی را در `host` بنویس.
 
 ## استفاده در برنامه
 باینری را اجرا کن، منتظر `READY` بمان و ترافیک TUN را به پورت SOCKS5 بده (همان کاری که با Aether می‌کنی).

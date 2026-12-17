@@ -6,46 +6,46 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
-	"log"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-	"os"
+	"net/url"
+	"time"
 )
 
 //go:embed worker.js
 var workerJS []byte
 
-// deploy uploads the worker to the user's own account and writes the config.
-func deploy(args []string) {
-	f := flag.NewFlagSet("deploy", flag.ExitOnError)
-	account := f.String("account", os.Getenv("CF_ACCOUNT_ID"), "Cloudflare account id")
-	name := f.String("name", "", "worker name (random if empty)")
-	out := f.String("config", "clubflare.json", "config to write")
-	f.Parse(args)
-	token := os.Getenv("CF_API_TOKEN")
-	if token == "" || *account == "" {
-		log.Fatal("set CF_API_TOKEN and CF_ACCOUNT_ID")
+// deploy uploads the worker to the user's own account.
+func deploy(account, token string) (host, uuid string, err error) {
+	if account == "" || token == "" {
+		return "", "", errors.New("account_id and api_token are required")
 	}
 	u := make([]byte, 20)
 	rand.Read(u)
-	if *name == "" {
-		*name = fmt.Sprintf("cf-%x", u[16:])
-	}
+	name := fmt.Sprintf("cf-%x", u[16:])
 	u[6], u[8] = u[6]&0x0f|0x40, u[8]&0x3f|0x80
-	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+	uuid = fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
 
-	api := "https://api.cloudflare.com/client/v4/accounts/" + *account + "/workers"
+	api := "https://api.cloudflare.com/client/v4/accounts/" + url.PathEscape(account) + "/workers"
 	call := func(method, path, ctype string, body []byte) json.RawMessage {
-		req, _ := http.NewRequest(method, api+path, bytes.NewReader(body))
+		if err != nil {
+			return nil
+		}
+		req, e := http.NewRequest(method, api+path, bytes.NewReader(body))
+		if e != nil {
+			err = e
+			return nil
+		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", ctype)
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			log.Fatal(err)
+		client := &http.Client{Timeout: 30 * time.Second}
+		res, e := client.Do(req)
+		if e != nil {
+			err = e
+			return nil
 		}
 		defer res.Body.Close()
 		raw, _ := io.ReadAll(res.Body)
@@ -54,7 +54,7 @@ func deploy(args []string) {
 			Result  json.RawMessage
 		}
 		if json.Unmarshal(raw, &r) != nil || !r.Success {
-			log.Fatal(errors.New(res.Status + ": " + string(raw)))
+			err = errors.New(res.Status + ": " + string(raw))
 		}
 		return r.Result
 	}
@@ -75,15 +75,11 @@ func deploy(args []string) {
 	})
 	p.Write(workerJS)
 	m.Close()
-	call("PUT", "/scripts/"+*name, m.FormDataContentType(), b.Bytes())
-	call("POST", "/scripts/"+*name+"/subdomain", "application/json", []byte(`{"enabled":true}`))
+	call("PUT", "/scripts/"+name, m.FormDataContentType(), b.Bytes())
+	call("POST", "/scripts/"+name+"/subdomain", "application/json", []byte(`{"enabled":true}`))
 
-	cfg, _ := json.MarshalIndent(Config{
-		Listen: "127.0.0.1:1819", Host: *name + "." + sub.Subdomain + ".workers.dev", UUID: uuid,
-		CleanIPs: []string{}, Exits: map[string]string{}, Fragment: true,
-	}, "", "  ")
-	if err := os.WriteFile(*out, cfg, 0600); err != nil {
-		log.Fatal(err)
+	if err == nil && sub.Subdomain == "" {
+		err = errors.New("this account has no workers.dev subdomain yet")
 	}
-	log.Printf("DEPLOYED, config written to %s", *out)
+	return name + "." + sub.Subdomain + ".workers.dev", uuid, err
 }

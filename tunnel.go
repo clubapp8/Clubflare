@@ -17,8 +17,8 @@ import (
 	"time"
 )
 
-func serve(c Config) error {
-	l, err := net.Listen("tcp", c.Listen)
+func serve(listen string, s *Store) error {
+	l, err := net.Listen("tcp", listen)
 	if err != nil {
 		return err
 	}
@@ -28,14 +28,19 @@ func serve(c Config) error {
 		if err != nil {
 			return err
 		}
-		go handle(c, conn)
+		go handle(s, conn)
 	}
 }
 
-func handle(c Config, app net.Conn) {
+func handle(s *Store, app net.Conn) {
 	defer app.Close()
 	target, err := socks5(app)
 	if err != nil {
+		return
+	}
+	c, ok := s.current()
+	if !ok {
+		app.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	remote, br, err := dial(c)
