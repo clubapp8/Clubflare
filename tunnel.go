@@ -472,7 +472,7 @@ func dialOne(ctx context.Context, c Config, ip string) (net.Conn, *bufio.Reader,
 	}
 	addr, host := ip, c.Host
 	if _, _, err := net.SplitHostPort(ip); err != nil {
-		addr = net.JoinHostPort(ip, "443")
+		addr = net.JoinHostPort(strings.Trim(ip, "[]"), "443") // "[::1]" without a port
 	}
 	d := net.Dialer{Timeout: connectTTL}
 	conn, err := d.DialContext(ctx, "tcp", addr)

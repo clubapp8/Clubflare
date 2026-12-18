@@ -57,7 +57,7 @@ function settings(env) {
 function pick(a) { return a.length ? a[Math.floor(Math.random() * a.length)] : ''; }
 
 async function cover(req, u, fb) {
-  const t = new URL(u.pathname + u.search, fb);
+  const t = new URL(new URL(fb).origin + u.pathname + u.search); // origin + path: a path like //evil.com must not become a new host
   const h = new Headers(req.headers);
   h.delete('host');
   const init = { method: req.method, headers: h, redirect: 'manual' };
