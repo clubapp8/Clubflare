@@ -184,3 +184,36 @@ func TestServeECHLoopbackOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestFakeECHShape(t *testing.T) {
+	l, err := fakeECH(echOuter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(binary.BigEndian.Uint16(l)) != len(l)-2 {
+		t.Fatalf("list length %d does not match the %d bytes after it", binary.BigEndian.Uint16(l), len(l)-2)
+	}
+	cfg := l[2:]
+	if cfg[0] != 0xfe || cfg[1] != 0x0d || int(binary.BigEndian.Uint16(cfg[2:])) != len(cfg)-4 {
+		t.Fatalf("bad ECHConfig header % x", cfg[:4])
+	}
+	if !strings.Contains(string(cfg), echOuter) {
+		t.Fatal("public name missing")
+	}
+}
+
+func TestResolverStartsWithoutDoH(t *testing.T) {
+	r := newEchResolver()
+	r.servers = nil // no DoH at all: the first config must still come out
+	cfg, ips, err := r.get(context.Background())
+	if err != nil || len(cfg) == 0 || len(ips) == 0 {
+		t.Fatalf("cfg %d ips %v err %v", len(cfg), ips, err)
+	}
+	r.invalidate() // the made-up config failed with no retry config: the next lookup is DoH, which has no server here
+	if _, _, err := r.get(context.Background()); err == nil {
+		t.Fatal("want the DoH fallback to run (and fail with no servers)")
+	}
+	if _, _, err := r.get(context.Background()); err != nil {
+		t.Fatalf("after a failed DoH lookup the no-lookup route must be tried again: %v", err)
+	}
+}

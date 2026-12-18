@@ -10,6 +10,8 @@ package main
 
 import (
 	"context"
+	"crypto/ecdh"
+	crand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -38,6 +40,9 @@ const (
 	svcbKeyECH    = 5
 	dnsTypeA      = 1
 	dnsTypeHTTPS  = 65
+	// echOuter is the public name Cloudflare's ECH configs use. A made-up config that names it is rejected by the server,
+	// which answers with its real config (retry_configs): so no DNS lookup is needed to get one.
+	echOuter = "cloudflare-ech.com"
 )
 
 // DNS-over-HTTPS JSON endpoints, tried in order. IP literals: no name lookup is needed to reach them.
@@ -46,9 +51,37 @@ var dohServers = []string{
 	"https://8.8.4.4/resolve", "https://9.9.9.9:5053/dns-query", // more ways out where the first ones are filtered
 }
 
-// echFallbackIPs are Cloudflare API edge addresses used only when no DoH server could answer the A query
-// (the ECH config itself still has to come from DoH). The same addresses BPB-VPN dials for api.cloudflare.com.
+// echFallbackIPs are the Cloudflare API edge addresses dialed first (no lookup needed) and used whenever DoH cannot
+// answer the A query. The same addresses BPB-VPN dials for api.cloudflare.com.
 var echFallbackIPs = []string{"188.114.97.0", "188.114.96.0"}
+
+// fakeECH builds an ECHConfigList that no server can decrypt (random X25519 key, public name echOuter). Cloudflare answers
+// such a hello with its real config, which Go hands back as ECHRejectionError.RetryConfigList. This is how BPB-VPN reaches
+// api.cloudflare.com without DoH, which is often filtered exactly where the API is blocked.
+// Layout: ECHConfig{version 0xfe0d, length, config_id, kem X25519, public_key, [kdf HKDF-SHA256, aead AES-128-GCM], max name length, public_name, no extensions}.
+func fakeECH(public string) ([]byte, error) {
+	k, err := ecdh.X25519().GenerateKey(crand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	id := make([]byte, 1)
+	if _, err := crand.Read(id); err != nil {
+		return nil, err
+	}
+	u16 := func(n int) []byte { return []byte{byte(n >> 8), byte(n)} }
+	c := append([]byte{}, id...)
+	c = append(c, 0x00, 0x20) // KEM: DHKEM(X25519, HKDF-SHA256)
+	c = append(c, u16(32)...)
+	c = append(c, k.PublicKey().Bytes()...)
+	c = append(c, u16(4)...)             // one cipher suite
+	c = append(c, 0, 1, 0, 1)            // HKDF-SHA256, AES-128-GCM
+	c = append(c, 64, byte(len(public))) // maximum_name_length, public_name length
+	c = append(c, public...)
+	c = append(c, 0, 0) // no extensions
+	cfg := append([]byte{0xfe, 0x0d}, u16(len(c))...)
+	cfg = append(cfg, c...)
+	return append(u16(len(cfg)), cfg...), nil
+}
 
 type dohAnswer struct {
 	Type int    `json:"type"`
@@ -170,18 +203,20 @@ func parseA(ans []dohAnswer) []string {
 
 // echResolver caches the ECH config and the addresses of api.cloudflare.com.
 type echResolver struct {
-	hc      *http.Client
-	servers []string
-	mu      sync.Mutex
-	cfg     []byte
-	ips     []string
-	exp     time.Time
-	port    string         // "443"; tests use another port
-	roots   *x509.CertPool // nil = system roots; tests use their own
+	hc       *http.Client
+	servers  []string
+	mu       sync.Mutex
+	cfg      []byte
+	ips      []string
+	exp      time.Time
+	grease   bool           // the cached config is the made-up one (not yet replaced by the server's)
+	noGrease bool           // the made-up config failed without a retry config: use DoH next
+	port     string         // "443"; tests use another port
+	roots    *x509.CertPool // nil = system roots; tests use their own
 }
 
 func newEchResolver() *echResolver {
-	return &echResolver{hc: &http.Client{Timeout: 8 * time.Second}, servers: dohServers, port: "443"}
+	return &echResolver{hc: &http.Client{Timeout: 3 * time.Second}, servers: dohServers, port: "443"}
 }
 
 func (r *echResolver) get(ctx context.Context) ([]byte, []string, error) {
@@ -190,6 +225,19 @@ func (r *echResolver) get(ctx context.Context) ([]byte, []string, error) {
 	if r.cfg != nil && len(r.ips) > 0 && time.Now().Before(r.exp) {
 		return r.cfg, append([]string(nil), r.ips...), nil
 	}
+	useDoH := r.noGrease
+	r.noGrease = false // a DoH failure below must not lock the no-lookup route out for good
+	if !useDoH {
+		// First choice, no lookup at all: a made-up config and the known edge addresses. The server's retry config replaces it.
+		if cfg, err := fakeECH(echOuter); err == nil {
+			r.cfg, r.ips, r.exp, r.grease = cfg, append([]string(nil), echFallbackIPs...), time.Now().Add(echCacheTTL), true
+			return r.cfg, append([]string(nil), r.ips...), nil
+		}
+	}
+	// Fallback: ask DoH for the real config (each server gets 3 s, and the whole lookup 12 s, so a filtered DoH cannot stall for minutes).
+	dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	ctx = dctx
 	h, err := dohQuery(ctx, r.hc, r.servers, echHost, dnsTypeHTTPS)
 	if err != nil {
 		return nil, nil, err
@@ -206,19 +254,21 @@ func (r *echResolver) get(ctx context.Context) ([]byte, []string, error) {
 		// The HTTPS (ECH) answer came, so DoH works; the A answer did not: use the known edge addresses.
 		ips = append([]string(nil), echFallbackIPs...)
 	}
-	r.cfg, r.ips, r.exp = cfg, ips, time.Now().Add(echCacheTTL)
+	r.cfg, r.ips, r.exp, r.grease = cfg, ips, time.Now().Add(echCacheTTL), false
 	return r.cfg, append([]string(nil), r.ips...), nil
 }
 
 func (r *echResolver) set(cfg []byte) {
 	r.mu.Lock()
-	r.cfg, r.exp = cfg, time.Now().Add(echCacheTTL)
+	r.cfg, r.exp, r.grease = cfg, time.Now().Add(echCacheTTL), false
 	r.mu.Unlock()
 }
 
 func (r *echResolver) invalidate() {
 	r.mu.Lock()
-	r.cfg, r.ips = nil, nil
+	// The no-lookup route failed without a retry config: try DoH next. A failed DoH config: start with the no-lookup route again.
+	r.noGrease = r.grease
+	r.cfg, r.ips, r.grease = nil, nil, false
 	r.mu.Unlock()
 }
 
@@ -232,7 +282,7 @@ func tryECH(ctx context.Context, cfg []byte, ips []string, port string, roots *x
 	tc := &tls.Config{ServerName: echHost, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}, EncryptedClientHelloConfigList: cfg, RootCAs: roots}
 	err = errors.New("no address")
 	for _, ip := range ips {
-		d := net.Dialer{Timeout: 5 * time.Second}
+		d := net.Dialer{Timeout: 4 * time.Second}
 		c, e := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
 		if e != nil {
 			err = e
@@ -356,7 +406,7 @@ func serveECH(addr string) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("ECH gateway http://%s -> https://%s%s (ECH over DoH-resolved config)", l.Addr(), echHost, echPathPrefix)
+	log.Printf("ECH gateway http://%s -> https://%s%s (ECH; the config comes from the server itself, DoH only as a fallback)", l.Addr(), echHost, echPathPrefix)
 	srv := &http.Server{Handler: echGateway{rt: newEchResolver().transport()}, ReadHeaderTimeout: 10 * time.Second}
 	return srv.Serve(l)
 }
