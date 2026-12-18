@@ -41,7 +41,14 @@ const (
 )
 
 // DNS-over-HTTPS JSON endpoints, tried in order. IP literals: no name lookup is needed to reach them.
-var dohServers = []string{"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query", "https://8.8.8.8/resolve"}
+var dohServers = []string{
+	"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query", "https://8.8.8.8/resolve",
+	"https://8.8.4.4/resolve", "https://9.9.9.9:5053/dns-query", // more ways out where the first ones are filtered
+}
+
+// echFallbackIPs are Cloudflare API edge addresses used only when no DoH server could answer the A query
+// (the ECH config itself still has to come from DoH). The same addresses BPB-VPN dials for api.cloudflare.com.
+var echFallbackIPs = []string{"188.114.97.0", "188.114.96.0"}
 
 type dohAnswer struct {
 	Type int    `json:"type"`
@@ -191,13 +198,13 @@ func (r *echResolver) get(ctx context.Context) ([]byte, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	a, err := dohQuery(ctx, r.hc, r.servers, echHost, dnsTypeA)
-	if err != nil {
-		return nil, nil, err
+	var ips []string
+	if a, aerr := dohQuery(ctx, r.hc, r.servers, echHost, dnsTypeA); aerr == nil {
+		ips = parseA(a)
 	}
-	ips := parseA(a)
 	if len(ips) == 0 {
-		return nil, nil, errors.New("no address for " + echHost)
+		// The HTTPS (ECH) answer came, so DoH works; the A answer did not: use the known edge addresses.
+		ips = append([]string(nil), echFallbackIPs...)
 	}
 	r.cfg, r.ips, r.exp = cfg, ips, time.Now().Add(echCacheTTL)
 	return r.cfg, append([]string(nil), r.ips...), nil
@@ -323,7 +330,11 @@ func (g echGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.Header.Del("X-Forwarded-For")
 	resp, err := g.rt.RoundTrip(out)
 	if err != nil {
-		http.Error(w, "upstream: "+err.Error(), http.StatusBadGateway)
+		// Cloudflare's error shape, so the app can show the reason instead of a bare "502".
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		b, _ := json.Marshal(map[string]any{"success": false, "errors": []map[string]any{{"code": 0, "message": "ECH gateway: " + err.Error()}}})
+		w.Write(b)
 		return
 	}
 	defer resp.Body.Close()
